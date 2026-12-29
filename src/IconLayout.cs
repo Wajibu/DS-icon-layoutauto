@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace DesktopIconLayoutTool
 {
@@ -823,6 +825,110 @@ namespace DesktopIconLayoutTool
             if (l.Items.Count > n) Console.WriteLine("  ...（仅显示前 {0} 个）", n);
         }
 
+        private static int RepairIconCache()
+        {
+            Console.WriteLine("开始修复桌面图标显示（重建图标缓存）...");
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string explorerDir = Path.Combine(localAppData, @"Microsoft\Windows\Explorer");
+            List<string> cacheFiles = new List<string>();
+            if (Directory.Exists(explorerDir))
+            {
+                foreach (string f in Directory.GetFiles(explorerDir, "iconcache*.db"))
+                    cacheFiles.Add(f);
+            }
+            string legacy = Path.Combine(localAppData, "IconCache.db");
+            if (File.Exists(legacy)) cacheFiles.Add(legacy);
+
+            int killed = 0;
+            Process[] explorers = Process.GetProcessesByName("explorer");
+            foreach (Process p in explorers)
+            {
+                try
+                {
+                    p.Kill();
+                    if (p.WaitForExit(5000)) killed++;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+            Thread.Sleep(800);
+
+            int deleted = 0;
+            int failed = 0;
+            List<string> failedFiles = new List<string>();
+            foreach (string f in cacheFiles)
+            {
+                bool ok = false;
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    try
+                    {
+                        if (File.Exists(f)) File.Delete(f);
+                        ok = true;
+                        break;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(200);
+                    }
+                }
+                if (ok) deleted++;
+                else
+                {
+                    failed++;
+                    failedFiles.Add(Path.GetFileName(f));
+                }
+            }
+
+            bool started = false;
+            if (Process.GetProcessesByName("explorer").Length == 0)
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo("explorer.exe");
+                    psi.UseShellExecute = true;
+                    Process.Start(psi);
+                    started = true;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("启动资源管理器失败: " + ex.Message);
+                }
+            }
+            for (int i = 0; i < 50 && Process.GetProcessesByName("explorer").Length == 0; i++)
+                Thread.Sleep(200);
+
+            string ie4uinit = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\ie4uinit.exe");
+            if (File.Exists(ie4uinit))
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(ie4uinit, "-show");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    Process p = Process.Start(psi);
+                    if (p != null)
+                    {
+                        p.WaitForExit(5000);
+                        p.Dispose();
+                    }
+                }
+                catch { }
+            }
+            Thread.Sleep(1000);
+
+            Console.WriteLine("图标缓存修复完成：已停止资源管理器 {0} 个，删除图标缓存文件 {1} 个（共找到 {2} 个）{3}。",
+                killed, deleted, cacheFiles.Count, started ? "，已重新启动资源管理器" : "");
+            if (failed > 0)
+            {
+                Console.WriteLine("以下图标缓存文件被占用、未能删除：{0}", string.Join("、", failedFiles.ToArray()));
+                Console.WriteLine("请关闭正在使用这些图标的程序后重新运行本功能。");
+                return 5;
+            }
+            Console.WriteLine("请等待几秒让系统重新绘制桌面图标；若个别图标仍显示为白色，再运行一次本功能即可。");
+            return 0;
+        }
+
         private static int Main(string[] args)
         {
             try
@@ -872,6 +978,10 @@ namespace DesktopIconLayoutTool
                         {
                             ShowSaved(path);
                         }
+                        else if (cmd == "repair" || cmd == "修复" || cmd == "fix")
+                        {
+                            rc = RepairIconCache();
+                        }
                         else
                         {
                             known = false;
@@ -880,6 +990,7 @@ namespace DesktopIconLayoutTool
                             Console.WriteLine("  桌面图标布局.exe save      保存当前桌面图标布局");
                             Console.WriteLine("  桌面图标布局.exe restore   恢复已保存的布局（加 --scale 可跨分辨率按比例缩放）");
                             Console.WriteLine("  桌面图标布局.exe list      查看已保存的布局");
+                            Console.WriteLine("  桌面图标布局.exe repair    修复桌面白图标（重建图标缓存并重启资源管理器）");
                         }
                     }
                     catch (Exception ex)
@@ -903,8 +1014,9 @@ namespace DesktopIconLayoutTool
                     Console.WriteLine("  1. 保存当前桌面图标布局");
                     Console.WriteLine("  2. 恢复已保存的布局");
                     Console.WriteLine("  3. 查看已保存的布局");
+                    Console.WriteLine("  4. 修复桌面白图标（重建图标缓存并重启资源管理器）");
                     Console.WriteLine("  0. 退出");
-                    Console.Write("请选择 [0-3]: ");
+                    Console.Write("请选择 [0-4]: ");
                     string line = Console.ReadLine();
                     if (line == null) break;
                     line = line.Trim();
@@ -922,6 +1034,10 @@ namespace DesktopIconLayoutTool
                         else if (line == "3")
                         {
                             ShowSaved(path);
+                        }
+                        else if (line == "4")
+                        {
+                            RepairIconCache();
                         }
                         else
                         {
