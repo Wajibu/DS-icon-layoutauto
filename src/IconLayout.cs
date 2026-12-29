@@ -90,6 +90,9 @@ namespace DesktopIconLayoutTool
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
 
@@ -436,13 +439,67 @@ namespace DesktopIconLayoutTool
             return info;
         }
 
+        private static int MinPositiveDiff(List<int> values)
+        {
+            if (values.Count < 2) return 0;
+            List<int> sorted = new List<int>(values);
+            sorted.Sort();
+            int best = 0;
+            for (int i = 1; i < sorted.Count; i++)
+            {
+                int d = sorted[i] - sorted[i - 1];
+                if (d > 0 && (best == 0 || d < best)) best = d;
+            }
+            return best;
+        }
+
+        private static int MostCommonResidue(List<int> values, int pitch)
+        {
+            if (pitch <= 0 || values.Count == 0) return 0;
+            Dictionary<int, int> counts = new Dictionary<int, int>();
+            int best = 0, bestCount = -1;
+            foreach (int v in values)
+            {
+                int r = v % pitch;
+                if (r < 0) r += pitch;
+                int c;
+                counts.TryGetValue(r, out c);
+                c++;
+                counts[r] = c;
+                if (c > bestCount) { bestCount = c; best = r; }
+            }
+            return best;
+        }
+
+        private static long CellKey(int col, int row)
+        {
+            return ((long)col << 32) | (uint)row;
+        }
+
+        private static int CellCol(long key)
+        {
+            return (int)(key >> 32);
+        }
+
+        private static int CellRow(long key)
+        {
+            return (int)(key & 0xFFFFFFFFL);
+        }
+
+        private static long PointCell(int x, int y, int originX, int originY, int pitchX, int pitchY)
+        {
+            int col = (int)Math.Round((x - originX) / (double)pitchX);
+            int row = (int)Math.Round((y - originY) / (double)pitchY);
+            return CellKey(col, row);
+        }
+
         private static int Restore(Desktop desk, string path, bool allowScale)
         {
             LayoutInfo saved = Load(path);
             if (saved == null)
             {
                 Console.WriteLine("还没有保存过布局：{0}", path);
-                Console.WriteLine("请先运行“保存”（或双击“保存桌面图标布局.bat”）。");
+                Console.WriteLine("请先运行“保存桌面图标布局”快捷方式。");
                 return 1;
             }
             if (desk.IsAutoArrange())
@@ -466,6 +523,7 @@ namespace DesktopIconLayoutTool
                     return 3;
                 }
             }
+
             List<IconInfo> current = desk.GetItems();
             Dictionary<string, Queue<Pt>> targets = new Dictionary<string, Queue<Pt>>();
             foreach (IconInfo s in saved.Items)
@@ -476,28 +534,253 @@ namespace DesktopIconLayoutTool
             }
             double sx = saved.Width > 0 ? (double)w / saved.Width : 1.0;
             double sy = saved.Height > 0 ? (double)h / saved.Height : 1.0;
-            int matched = 0, moved = 0, failed = 0;
-            List<string> failedNames = new List<string>();
+
+            Dictionary<int, int> slotOf = new Dictionary<int, int>();
+            for (int i = 0; i < current.Count; i++) slotOf[current[i].Index] = i;
+
+            List<IconInfo> matchedItems = new List<IconInfo>();
+            List<Pt> matchedTargets = new List<Pt>();
+            List<IconInfo> newItems = new List<IconInfo>();
             foreach (IconInfo cur in current)
             {
                 Queue<Pt> q;
-                if (!targets.TryGetValue(cur.Name, out q) || q.Count == 0) continue;
+                if (!targets.TryGetValue(cur.Name, out q) || q.Count == 0)
+                {
+                    newItems.Add(cur);
+                    continue;
+                }
                 Pt t = q.Dequeue();
-                matched++;
                 int tx = t.X, ty = t.Y;
                 if (allowScale && mismatch)
                 {
                     tx = (int)Math.Round(t.X * sx);
                     ty = (int)Math.Round(t.Y * sy);
                 }
-                if (tx == cur.X && ty == cur.Y) continue;
-                if (desk.SetItemPosition(cur.Index, tx, ty)) moved++;
+                matchedItems.Add(cur);
+                matchedTargets.Add(new Pt(tx, ty));
+            }
+            int matched = matchedItems.Count;
+
+            // 桌面图标网格：借助当前图标坐标推导间距与原点，找不到时退回系统度量。
+            List<int> curXs = new List<int>();
+            List<int> curYs = new List<int>();
+            foreach (IconInfo cur in current) { curXs.Add(cur.X); curYs.Add(cur.Y); }
+            int pitchX = MinPositiveDiff(curXs);
+            int pitchY = MinPositiveDiff(curYs);
+            if (pitchX <= 0 || pitchY <= 0)
+            {
+                List<int> targetXs = new List<int>(curXs);
+                List<int> targetYs = new List<int>(curYs);
+                foreach (Pt t in matchedTargets) { targetXs.Add(t.X); targetYs.Add(t.Y); }
+                if (pitchX <= 0) pitchX = MinPositiveDiff(targetXs);
+                if (pitchY <= 0) pitchY = MinPositiveDiff(targetYs);
+            }
+            if (pitchX <= 0) pitchX = Native.GetSystemMetrics(38);
+            if (pitchY <= 0) pitchY = Native.GetSystemMetrics(39);
+            if (pitchX <= 0) pitchX = 100;
+            if (pitchY <= 0) pitchY = 100;
+
+            List<int> allXs = new List<int>(curXs);
+            List<int> allYs = new List<int>(curYs);
+            foreach (Pt t in matchedTargets) { allXs.Add(t.X); allYs.Add(t.Y); }
+            int originX = MostCommonResidue(allXs, pitchX);
+            int originY = MostCommonResidue(allYs, pitchY);
+            int maxCol = (w - originX) / pitchX - 1;
+            int maxRow = (h - originY) / pitchY - 1;
+
+            int n = current.Count;
+            long[] currentCell = new long[n];
+            long[] desiredCell = new long[n];
+            int[] desiredX = new int[n];
+            int[] desiredY = new int[n];
+            bool[] hasDesired = new bool[n];
+            Dictionary<long, int> owner = new Dictionary<long, int>();
+            for (int i = 0; i < n; i++)
+            {
+                currentCell[i] = PointCell(current[i].X, current[i].Y, originX, originY, pitchX, pitchY);
+                if (!owner.ContainsKey(currentCell[i])) owner[currentCell[i]] = i;
+            }
+
+            Dictionary<long, int> targetCells = new Dictionary<long, int>();
+            bool targetConflict = false;
+            for (int k = 0; k < matchedItems.Count; k++)
+            {
+                int slot = slotOf[matchedItems[k].Index];
+                Pt t = matchedTargets[k];
+                long cell = PointCell(t.X, t.Y, originX, originY, pitchX, pitchY);
+                if (targetCells.ContainsKey(cell)) targetConflict = true;
+                else targetCells[cell] = slot;
+                hasDesired[slot] = true;
+                desiredCell[slot] = cell;
+                desiredX[slot] = t.X;
+                desiredY[slot] = t.Y;
+            }
+
+            // 先为“新增图标”保留目标位置之外的空格，后续安置时优先保证原图标归位。
+            HashSet<long> reserved = new HashSet<long>(targetCells.Keys);
+            int newPlaced = 0;
+            List<string> noSlotNames = new List<string>();
+            foreach (IconInfo nit in newItems)
+            {
+                int slot = slotOf[nit.Index];
+                int cc = CellCol(currentCell[slot]);
+                int rr = CellRow(currentCell[slot]);
+                bool found = false;
+                double bestDist = double.MaxValue;
+                int bestCol = 0, bestRow = 0;
+                for (int r = 0; r <= maxRow; r++)
+                {
+                    for (int c = 0; c <= maxCol; c++)
+                    {
+                        long k = CellKey(c, r);
+                        if (reserved.Contains(k)) continue;
+                        double dx = c - cc, dy = r - rr;
+                        double dist = dx * dx + dy * dy;
+                        if (!found || dist < bestDist - 0.0001 ||
+                            (Math.Abs(dist - bestDist) < 0.0001 && (r < bestRow || (r == bestRow && c < bestCol))))
+                        {
+                            found = true;
+                            bestDist = dist;
+                            bestCol = c;
+                            bestRow = r;
+                        }
+                    }
+                }
+                if (found)
+                {
+                    long cell = CellKey(bestCol, bestRow);
+                    reserved.Add(cell);
+                    hasDesired[slot] = true;
+                    desiredCell[slot] = cell;
+                    desiredX[slot] = originX + bestCol * pitchX;
+                    desiredY[slot] = originY + bestRow * pitchY;
+                    newPlaced++;
+                }
                 else
                 {
-                    failed++;
-                    if (failedNames.Count < 10) failedNames.Add(cur.Name);
+                    noSlotNames.Add(nit.Name);
+                    hasDesired[slot] = false;
+                    desiredCell[slot] = currentCell[slot];
+                    desiredX[slot] = nit.X;
+                    desiredY[slot] = nit.Y;
                 }
             }
+
+            // 逐格搬运：只有目标格为空时才设置位置；遇到循环占用时先挪到临时空格再继续。
+            HashSet<int> failedSet = new HashSet<int>();
+            int moved = 0;
+            int guard = 0;
+            int maxGuard = n * 8 + 200;
+            while (guard++ < maxGuard)
+            {
+                bool changed = true;
+                while (changed && guard++ < maxGuard)
+                {
+                    changed = false;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (!hasDesired[i] || failedSet.Contains(i)) continue;
+                        if (currentCell[i] == desiredCell[i]) continue;
+                        int occ;
+                        if (owner.TryGetValue(desiredCell[i], out occ) && occ != i)
+                        {
+                            if (hasDesired[occ] && desiredCell[occ] != currentCell[occ]) continue;
+                            failedSet.Add(i);
+                            continue;
+                        }
+                        if (desk.SetItemPosition(current[i].Index, desiredX[i], desiredY[i]))
+                        {
+                            int rem;
+                            if (owner.TryGetValue(currentCell[i], out rem) && rem == i) owner.Remove(currentCell[i]);
+                            currentCell[i] = desiredCell[i];
+                            owner[currentCell[i]] = i;
+                            moved++;
+                            changed = true;
+                        }
+                        else
+                        {
+                            failedSet.Add(i);
+                        }
+                    }
+                }
+
+                int pick = -1;
+                for (int i = 0; i < n; i++)
+                {
+                    if (hasDesired[i] && !failedSet.Contains(i) && currentCell[i] != desiredCell[i])
+                    {
+                        pick = i;
+                        break;
+                    }
+                }
+                if (pick < 0) break;
+
+                HashSet<long> finalCells = new HashSet<long>();
+                for (int i = 0; i < n; i++) if (hasDesired[i]) finalCells.Add(desiredCell[i]);
+                bool tempFound = false;
+                long tempCell = 0;
+                int tempCol = 0, tempRow = 0;
+                for (int r = 0; r <= maxRow && !tempFound; r++)
+                {
+                    for (int c = 0; c <= maxCol; c++)
+                    {
+                        long k = CellKey(c, r);
+                        if (finalCells.Contains(k)) continue;
+                        if (owner.ContainsKey(k)) continue;
+                        tempFound = true;
+                        tempCell = k;
+                        tempCol = c;
+                        tempRow = r;
+                        break;
+                    }
+                }
+                if (!tempFound)
+                {
+                    failedSet.Add(pick);
+                    break;
+                }
+                int ttx = originX + tempCol * pitchX;
+                int tty = originY + tempRow * pitchY;
+                if (desk.SetItemPosition(current[pick].Index, ttx, tty))
+                {
+                    int rem;
+                    if (owner.TryGetValue(currentCell[pick], out rem) && rem == pick) owner.Remove(currentCell[pick]);
+                    currentCell[pick] = tempCell;
+                    owner[tempCell] = pick;
+                    moved++;
+                }
+                else
+                {
+                    failedSet.Add(pick);
+                }
+            }
+
+            // 回读校验，防止 ListView 在落位时自行挪动图标。
+            List<IconInfo> after = desk.GetItems();
+            Dictionary<int, IconInfo> afterByIndex = new Dictionary<int, IconInfo>();
+            foreach (IconInfo a in after) afterByIndex[a.Index] = a;
+            HashSet<int> bad = new HashSet<int>(failedSet);
+            for (int i = 0; i < n; i++)
+            {
+                if (!hasDesired[i]) continue;
+                IconInfo a;
+                if (!afterByIndex.TryGetValue(current[i].Index, out a) ||
+                    Math.Abs(a.X - desiredX[i]) > 2 || Math.Abs(a.Y - desiredY[i]) > 2)
+                {
+                    bad.Add(i);
+                }
+            }
+            int failed = bad.Count + noSlotNames.Count;
+            List<string> failedNames = new List<string>();
+            foreach (int i in bad)
+            {
+                if (failedNames.Count < 10) failedNames.Add(current[i].Name);
+            }
+            if (noSlotNames.Count > 0)
+            {
+                Console.WriteLine("桌面没有空余网格，以下新增图标无法移动：{0}", string.Join("、", noSlotNames.ToArray()));
+            }
+
             int missing = 0;
             List<string> missingNames = new List<string>();
             foreach (KeyValuePair<string, Queue<Pt>> kv in targets)
@@ -508,8 +791,12 @@ namespace DesktopIconLayoutTool
                     if (missingNames.Count < 10) missingNames.Add(kv.Key);
                 }
             }
-            Console.WriteLine("保存时图标: {0} 个；本次匹配到: {1} 个；实际移动: {2} 个；失败: {3} 个。",
-                saved.Items.Count, matched, moved, failed);
+            Console.WriteLine("保存时图标: {0} 个；本次匹配到: {1} 个；新增图标: {2} 个（已排空位: {3} 个）；移动次数: {4}；失败: {5} 个。",
+                saved.Items.Count, matched, newItems.Count, newPlaced, moved, failed);
+            if (newItems.Count > 0)
+                Console.WriteLine("新增图标已按“原有图标优先”处理：先让原图标回到原位，新增图标放到最近空位。");
+            if (targetConflict)
+                Console.WriteLine("警告：保存的布局中存在多个图标位置相同，恢复结果可能不完整。");
             if (missing > 0)
                 Console.WriteLine("有 {0} 个保存时存在的图标在当前桌面找不到（可能被删除或改名）：{1}",
                     missing, string.Join("、", missingNames.ToArray()));
