@@ -1,0 +1,8 @@
+# 运行数据与构建产物（不提交）
+_build/
+layouts/
+*.lnk
+*.pdb
+*.user
+.vs/
+last_error.txt
