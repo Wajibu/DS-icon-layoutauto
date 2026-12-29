@@ -13,7 +13,7 @@
 
 ## 下载与运行
 
-仓库根目录已包含编译好的程序：
+可以在 [Releases](https://github.com/Wajibu/DS-icon-layoutauto/releases/latest) 下载编译好的 exe；仓库根目录也包含同样编译好的程序：
 
 | 文件 | 作用 |
 | --- | --- |
